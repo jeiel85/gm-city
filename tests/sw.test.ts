@@ -1,6 +1,7 @@
 // public/sw.js 를 가짜 CacheStorage·fetch 와 함께 vm 에서 돌려 data/ 캐시 규칙을 확인한다.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
@@ -12,7 +13,8 @@ type Listener = (event: unknown) => void;
 function createSw() {
   const stores = new Map<string, Map<string, Response>>();
   const listeners = new Map<string, Listener>();
-  const network = { online: true, body: (url: string) => `net:${url}` };
+  // 네트워크는 경로별 현재 배포의 내용을 준다(GitHub Pages 처럼 쿼리는 무시).
+  const network = { online: true, files: new Map<string, string>() };
 
   const openCache = (name: string) => {
     if (!stores.has(name)) stores.set(name, new Map());
@@ -48,7 +50,7 @@ function createSw() {
   const fetchFn = async (input: Request | string) => {
     const url = typeof input === 'string' ? new URL(input, SCOPE).href : input.url;
     if (!network.online) throw new TypeError('Failed to fetch');
-    return new Response(network.body(url));
+    return new Response(network.files.get(new URL(url).pathname) ?? `asset:${url}`);
   };
   const self = {
     location: new URL(SCOPE + 'sw.js'),
@@ -57,7 +59,7 @@ function createSw() {
     clients: { claim: async () => {} },
   };
   vm.runInNewContext(readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8'), {
-    self, caches, fetch: fetchFn, URL, Response, Request, Promise, Set, Array,
+    self, caches, fetch: fetchFn, URL, Response, Request, Promise, Set, Array, Uint8Array, crypto: globalThis.crypto,
   });
 
   // fetch 이벤트를 흘려 보내고 응답과 waitUntil 작업이 끝나길 기다린다.
@@ -77,20 +79,49 @@ function createSw() {
   return { request, network, cachedUrls };
 }
 
+const h = (body: string) => createHash('sha256').update(body).digest('hex').slice(0, 16);
+const deploy = (sw: ReturnType<typeof createSw>, world: string, trees = 'trees-A') => {
+  sw.network.files.set('/gm-city/data/world.gmc', world);
+  sw.network.files.set('/gm-city/data/trees.gmc', trees);
+};
+
 test('sw: data/ 새 버전을 캐시하면 같은 파일의 다른 버전은 지운다', async () => {
   const sw = createSw();
-  await sw.request('data/world.gmc?h=aaaa');
-  await sw.request('data/trees.gmc?h=aaaa');
-  await sw.request('data/world.gmc?h=bbbb');
-  assert.deepEqual(sw.cachedUrls(), [SCOPE + 'data/trees.gmc?h=aaaa', SCOPE + 'data/world.gmc?h=bbbb']);
+  deploy(sw, 'world-A');
+  await sw.request(`data/world.gmc?h=${h('world-A')}`);
+  await sw.request(`data/trees.gmc?h=${h('trees-A')}`);
+  deploy(sw, 'world-B');
+  await sw.request(`data/world.gmc?h=${h('world-B')}`);
+  assert.deepEqual(sw.cachedUrls(), [SCOPE + `data/trees.gmc?h=${h('trees-A')}`, SCOPE + `data/world.gmc?h=${h('world-B')}`]);
+});
+
+test('sw: 같은 해시 URL 로 다른 배포의 내용이 오면 기존 캐시를 덮어쓰지 않는다', async () => {
+  const sw = createSw();
+  deploy(sw, 'world-A');
+  await sw.request(`data/world.gmc?h=${h('world-A')}`);
+  deploy(sw, 'world-B'); // 서버는 이미 B. 캐시된 A 앱이 A 해시로 요청하면 B 내용이 온다
+  const res = await sw.request(`data/world.gmc?h=${h('world-A')}`);
+  assert.equal(await res.text(), 'world-B', '응답은 그대로 넘기고 거부는 loader 가 한다');
+  assert.deepEqual(sw.cachedUrls(), [SCOPE + `data/world.gmc?h=${h('world-A')}`]);
+  sw.network.online = false;
+  const offline = await sw.request(`data/world.gmc?h=${h('world-A')}`);
+  assert.equal(await offline.text(), 'world-A', '오프라인에서는 올바른 A 스냅샷이 남아 있다');
 });
 
 test('sw: 오프라인에서 data/ 는 같은 해시의 캐시만 쓰고 다른 배포의 파일로 대신하지 않는다', async () => {
   const sw = createSw();
-  await sw.request('data/world.gmc?h=aaaa');
+  deploy(sw, 'world-A');
+  await sw.request(`data/world.gmc?h=${h('world-A')}`);
   sw.network.online = false;
-  const same = await sw.request('data/world.gmc?h=aaaa');
-  assert.equal(await same.text(), `net:${SCOPE}data/world.gmc?h=aaaa`);
-  const other = await sw.request('data/world.gmc?h=bbbb');
+  const same = await sw.request(`data/world.gmc?h=${h('world-A')}`);
+  assert.equal(await same.text(), 'world-A');
+  const other = await sw.request(`data/world.gmc?h=${h('world-B')}`);
   assert.equal(other.type, 'error', '다른 해시는 캐시로 대신하지 않고 실패');
+});
+
+test('sw: 해시 없는 data/ 요청은 캐시하지 않는다', async () => {
+  const sw = createSw();
+  deploy(sw, 'world-A');
+  await sw.request('data/world.gmc');
+  assert.deepEqual(sw.cachedUrls(), []);
 });
