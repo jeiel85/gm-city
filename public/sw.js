@@ -1,14 +1,16 @@
 /* GM City 서비스워커 (scope: 이 파일이 있는 /gm-city/ 디렉터리)
  * - 내비게이션: network-first, 실패 시 캐시된 같은 페이지 → index.html (오프라인 실행)
- * - data/ (해시 없는 월드 데이터): network-first — 새 배포의 앱과 데이터 버전이 어긋나지 않게.
- *   용량이 커서 프리캐시하지 않고 런타임 캐시에만 둔다.
+ * - data/ (월드 데이터): 앱이 내용 해시를 붙인 URL(world.gmc?h=…)로 요청하므로 URL 하나가 배포 하나의 파일이다.
+ *   network-first 이고, 오프라인 대체는 같은 URL(같은 해시)만 쓴다 — 다른 배포의 파일과 섞이지 않는다.
+ *   새 버전을 캐시하면 같은 파일의 다른 버전은 지운다. 용량이 커서 프리캐시하지 않고 런타임 캐시에만 둔다.
+ *   (받은 내용이 해시와 같은지는 src/data/loader.ts 가 검사한다)
  * - 그 밖의 같은 출처 정적 자산(GET): stale-while-revalidate
  * - 페이지가 첫 로드에 받은 같은 출처 자원 목록(CACHE_URLS 메시지)을 받아 캐시에 채운다.
  *   (해시된 번들은 빌드마다 이름이 바뀌어 프리캐시 목록에 고정할 수 없고, 첫 로드는 SW 제어 전에 끝나므로)
  * - 캐시 쓰기는 event.waitUntil 로 이벤트 수명 안에서 끝낸다.
  * - 배포 구조가 바뀌면 CACHE_VERSION 을 올려 이전 캐시를 정리한다.
  */
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2'; // v2: data/ 를 해시 붙은 URL 로 캐시(이전의 해시 없는 data/ 캐시 정리)
 const CACHE_PREFIX = 'gm-city-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 const SCOPE_PATH = new URL('./', self.location).pathname;
@@ -60,13 +62,33 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function isDataUrl(url) {
+  return new URL(url).pathname.startsWith(DATA_PATH);
+}
+
+// data/ 파일 한 버전을 캐시에 넣고, 같은 파일의 다른 버전(쿼리가 다른 항목)은 지운다.
+function putData(cache, url, response) {
+  const target = new URL(url);
+  return cache.put(url, response)
+    .then(() => cache.keys())
+    .then((keys) => Promise.all(keys
+      .filter((key) => {
+        const u = new URL(key.url);
+        return u.pathname === target.pathname && u.search !== target.search;
+      })
+      .map((key) => cache.delete(key))));
+}
+
 function cachePut(request, response) {
   if (!response || !response.ok) return Promise.resolve();
   const copy = response.clone();
-  return caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+  return caches.open(CACHE_NAME).then((cache) => (isDataUrl(request.url)
+    ? putData(cache, request.url, copy)
+    : cache.put(request, copy)));
 }
 
 // 네트워크 우선. 응답이 오면 캐시 갱신을 이벤트 수명에 묶고, 실패하면 캐시(→ fallback)로 응답한다.
+// 내비게이션만 쿼리를 무시하고 찾는다. data/ 는 해시 쿼리까지 같은 항목만 쓴다.
 function networkFirst(event, fallbackUrl) {
   const { request } = event;
   const network = fetch(request);
@@ -122,7 +144,10 @@ self.addEventListener('message', (event) => {
   }
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => Promise.all(
     [...new Set(urls)].map((url) => cache.match(url).then((hit) => hit || fetch(url)
-      .then((response) => (response.ok ? cache.put(url, response) : undefined))
+      .then((response) => {
+        if (!response.ok) return undefined;
+        return isDataUrl(url) ? putData(cache, url, response) : cache.put(url, response);
+      })
       .catch(() => {})))
   )));
 });
