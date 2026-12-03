@@ -301,8 +301,10 @@ export function createSimulation(app: AppContext): System {
     focus.z = cp.z + camDir.z * t;
     focus.r = Math.min(14000, Math.max(700, t * 2.2));
   };
+  // 스폰 거절 샘플링이 프레임마다 수천 번 부르므로 표본 버퍼를 재사용한다(GC 끊김 방지).
+  const focusSample = new Float64Array(4);
   const nearFocus = (e: GraphEdge, slack = 1) => {
-    const o = [0, 0, 0, 0];
+    const o = focusSample;
     e.line.sample(e.line.length / 2, 0, o);
     return (o[0] - focus.x) ** 2 + (o[2] - focus.z) ** 2 < (focus.r * slack) ** 2;
   };
