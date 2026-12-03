@@ -21,7 +21,12 @@ function createSw() {
     const store = stores.get(name)!;
     const key = (r: Request | string) => (typeof r === 'string' ? new URL(r, SCOPE).href : r.url);
     return {
-      put: async (r: Request | string, res: Response) => { store.set(key(r), res); },
+      // 실제 캐시처럼 put·keys 에 시간이 걸린다(교체가 겹치는 경우를 재현하려면 필요).
+      put: async (r: Request | string, res: Response) => {
+        const k = key(r);
+        await new Promise((done) => setTimeout(done, 5));
+        store.set(k, res);
+      },
       match: async (r: Request | string, opts?: { ignoreSearch?: boolean }) => {
         const want = new URL(key(r));
         for (const [url, res] of store) {
@@ -30,7 +35,10 @@ function createSw() {
         }
         return undefined;
       },
-      keys: async () => [...store.keys()].map((url) => new Request(url)),
+      keys: async () => {
+        await new Promise((done) => setTimeout(done, 5));
+        return [...store.keys()].map((url) => new Request(url));
+      },
       delete: async (r: Request | string) => store.delete(key(r)),
       addAll: async () => {},
     };
@@ -50,7 +58,7 @@ function createSw() {
   const fetchFn = async (input: Request | string) => {
     const url = typeof input === 'string' ? new URL(input, SCOPE).href : input.url;
     if (!network.online) throw new TypeError('Failed to fetch');
-    return new Response(network.files.get(new URL(url).pathname) ?? `asset:${url}`);
+    return new Response(network.files.get(url) ?? network.files.get(new URL(url).pathname) ?? `asset:${url}`);
   };
   const self = {
     location: new URL(SCOPE + 'sw.js'),
@@ -124,4 +132,13 @@ test('sw: 해시 없는 data/ 요청은 캐시하지 않는다', async () => {
   deploy(sw, 'world-A');
   await sw.request('data/world.gmc');
   assert.deepEqual(sw.cachedUrls(), []);
+});
+
+test('sw: 같은 파일의 두 버전 교체가 겹쳐도 하나는 캐시에 남는다', async () => {
+  const sw = createSw();
+  deploy(sw, 'world-B');
+  // 배포 전환 중: 이전 앱의 A 요청은 아직 A 내용을 받고, 새 앱은 B 를 받는다
+  sw.network.files.set(SCOPE + `data/world.gmc?h=${h('world-A')}`, 'world-A');
+  await Promise.all([sw.request(`data/world.gmc?h=${h('world-A')}`), sw.request(`data/world.gmc?h=${h('world-B')}`)]);
+  assert.equal(sw.cachedUrls().length, 1, JSON.stringify(sw.cachedUrls()));
 });

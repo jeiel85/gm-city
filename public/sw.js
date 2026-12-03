@@ -77,18 +77,29 @@ function matchesUrlHash(url, response) {
     .then((digest) => Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').startsWith(expected));
 }
 
+// 같은 파일의 캐시 교체(넣기 → 다른 버전 지우기)를 파일 경로별로 한 번에 하나씩 한다.
+// 두 버전의 교체가 겹치면 서로의 항목을 지워 둘 다 사라질 수 있기 때문이다(나중에 끝난 쪽이 남는다).
+const dataLocks = new Map();
+function withDataLock(pathname, task) {
+  const run = (dataLocks.get(pathname) || Promise.resolve()).then(task);
+  const tail = run.catch(() => {});
+  dataLocks.set(pathname, tail);
+  tail.then(() => { if (dataLocks.get(pathname) === tail) dataLocks.delete(pathname); });
+  return run;
+}
+
 // data/ 파일 한 버전을 캐시에 넣고, 같은 파일의 다른 버전(쿼리가 다른 항목)은 지운다.
 // 내용이 URL 의 해시와 다르면(다른 배포의 파일) 아무것도 바꾸지 않는다.
 function putData(cache, url, response) {
   const target = new URL(url);
-  return matchesUrlHash(url, response).then((ok) => (!ok ? undefined : cache.put(url, response)
+  return matchesUrlHash(url, response).then((ok) => (!ok ? undefined : withDataLock(target.pathname, () => cache.put(url, response)
     .then(() => cache.keys())
     .then((keys) => Promise.all(keys
       .filter((key) => {
         const u = new URL(key.url);
         return u.pathname === target.pathname && u.search !== target.search;
       })
-      .map((key) => cache.delete(key))))));
+      .map((key) => cache.delete(key)))))));
 }
 
 function cachePut(request, response) {
