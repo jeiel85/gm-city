@@ -23,8 +23,12 @@ async function main() {
 
   try {
     ui.setLoading(0, '데이터 내려받는 중');
-    const data = await loadData(import.meta.env.BASE_URL + 'data/', (loaded, total, label) =>
-      ui.setLoading(0.6 * (loaded / total), `${label} 내려받는 중`),
+    // 배포 빌드는 데이터 파일 해시로 앱과 데이터의 짝을 맞춘다. 개발 서버는 data:build 로 파일이 바뀌어도
+    // 재시작 없이 보이도록 검사하지 않는다.
+    const data = await loadData(
+      import.meta.env.BASE_URL + 'data/',
+      (loaded, total, label) => ui.setLoading(0.6 * (loaded / total), `${label} 내려받는 중`),
+      import.meta.env.PROD ? __GM_DATA_HASHES__ : {},
     );
 
     const engine = createEngine(root, store, uniforms);
